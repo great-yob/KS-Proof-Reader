@@ -27,9 +27,17 @@ def HwpEditor(file_path: str, *args, **kwargs):
 
       .hwp / .hwpx          → HwpComEditor (32bit COM 브리지, 색상 적용 가능)
       KS_HWP_BACKEND=direct → HwpxEditor (ZIP 직접 편집, 색상 미적용)
+      .pdf                  → PdfSourceEditor (읽기 전용 — 결과물은 PDF 주석·정오표뿐)
     """
     backend = os.environ.get("KS_HWP_BACKEND", "").lower()
     ext = os.path.splitext(file_path)[1].lower()
+
+    if ext == ".pdf":
+        from .pdf_source import PdfSourceEditor
+        logger = kwargs.get("logger")
+        if logger:
+            logger("  편집기: PDF 텍스트 판독 (읽기 전용)")
+        return PdfSourceEditor(file_path, *args, **kwargs)
 
     if backend == "direct" and ext == ".hwpx":
         try:

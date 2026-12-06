@@ -22,6 +22,7 @@ from core import (
 from core.models import HL_DICT, HL_TYPO
 from core.correction_engine import build_engine
 from core import ai_guards
+from core import pdf_source
 from core import user_dict_file
 
 
@@ -160,7 +161,9 @@ class ProofreadingWorker(QThread):
         log  = self.log_message.emit
 
         # [1] 텍스트 추출 — open/close를 try/finally로 보호 (32비트 워커 누수 방지)
-        self.step_changed.emit("extract", "HWP 파일 열기 및 텍스트 추출 중…")
+        is_pdf = pdf_source.is_pdf(self.file_path)
+        self.step_changed.emit("extract", "PDF 텍스트 판독 중…" if is_pdf
+                               else "HWP 파일 열기 및 텍스트 추출 중…")
         self._emit_pct(3, "파일 열기 중…")
 
         editor = HwpEditor(self.file_path, logger=log)
@@ -200,7 +203,11 @@ class ProofreadingWorker(QThread):
             log(f"  추출 완료 — {char_count:,} 글자")
 
         if char_count < 10:
-            self.error.emit("추출된 텍스트가 너무 짧습니다. 파일을 확인하세요.")
+            if is_pdf:
+                self.error.emit("PDF에서 읽을 수 있는 글자가 거의 없습니다. 스캔(이미지) PDF는 "
+                                "교정할 수 없습니다 — 글자를 선택할 수 있는 PDF인지 확인하세요.")
+            else:
+                self.error.emit("추출된 텍스트가 너무 짧습니다. 파일을 확인하세요.")
             return
 
         if char_count > DOC_WARN_CHARS:

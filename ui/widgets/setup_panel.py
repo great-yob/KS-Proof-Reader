@@ -11,7 +11,7 @@ import os
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
-    QFrame, QScrollArea, QFileDialog, QSizePolicy
+    QFrame, QScrollArea, QFileDialog, QSizePolicy, QGraphicsOpacityEffect
 )
 
 from ui.widgets.components import (
@@ -22,6 +22,11 @@ from ui.widgets._toggle import ToggleSwitch
 from ui.styles.theme import restyle
 # 첨부 UI와 로더가 **같은 확장자 기준**을 쓰도록 core에서 가져온다(따로 적으면 어긋난다).
 from core.user_dict_file import EXTENSIONS as DICT_EXTENSIONS
+from core.pdf_source import is_pdf
+
+# 교정 원고로 받는 확장자. PDF는 읽기 전용 원고라 결과물이 'PDF (주석)'으로 고정된다
+#   (SetupPanel.set_source_kind).
+_SOURCE_EXTS = (".hwp", ".hwpx", ".pdf")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -118,10 +123,10 @@ class FilePanel(QFrame):
         self._dz_icon = IconLabel("file-down", role="text_muted", size=80, stroke_width=1.2)
         dz.addWidget(self._dz_icon, alignment=Qt.AlignCenter)
 
-        t = label("한글 원고 파일을 여기에 드래그하세요", role="h2")
+        t = label("원고 파일을 여기에 드래그하세요", role="h2")
         t.setAlignment(Qt.AlignCenter)
         dz.addWidget(t)
-        s = sub_label(".hwp / .hwpx 지원", wrap=True)
+        s = sub_label(".hwp / .hwpx / .pdf 지원", wrap=True)
         s.setAlignment(Qt.AlignCenter)
         dz.addWidget(s)
 
@@ -152,7 +157,9 @@ class FilePanel(QFrame):
         # 원색 파일형식 아이콘 — '무엇이 첨부됐는지'를 글자보다 먼저 말한다(사용자
         #   지시 2026-09-03). hwp.svg에는 `currentColor`가 없어 색 치환이 no-op이므로
         #   role을 주지 않는다(결과물 카드·산출물 목록과 같은 자산·같은 취급).
-        fc.addWidget(IconLabel("hwp", size=80), alignment=Qt.AlignCenter)
+        #   PDF 원고면 pdf 아이콘으로 바꾼다(set_file).
+        self._file_icon = IconLabel("hwp", size=80)
+        fc.addWidget(self._file_icon, alignment=Qt.AlignCenter)
         fc.addSpacing(12)   # 아이콘 ↔ 파일명 간격(기본 16 + 12 = 28)
 
         # 파일명은 **줄이지 않고 전부** 보여 준다(사용자 지정 2026-08-06) — 대신 줄바꿈.
@@ -189,7 +196,8 @@ class FilePanel(QFrame):
 
     def _browse(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "HWP 파일 선택", "", "한글 문서 (*.hwp *.hwpx)")
+            self, "원고 파일 선택", "",
+            "교정 원고 (*.hwp *.hwpx *.pdf);;한글 문서 (*.hwp *.hwpx);;PDF 문서 (*.pdf)")
         if path:
             self.file_selected.emit(path)
 
@@ -198,7 +206,7 @@ class FilePanel(QFrame):
             urls = event.mimeData().urls()
             if urls and urls[0].isLocalFile():
                 ext = urls[0].toLocalFile().lower()
-                if ext.endswith(".hwp") or ext.endswith(".hwpx"):
+                if ext.endswith(_SOURCE_EXTS):
                     self._dropzone.setProperty("active", "true")
                     restyle(self._dropzone)
                     event.acceptProposedAction()
@@ -228,7 +236,11 @@ class FilePanel(QFrame):
         name = os.path.basename(file_path)
         self._file_name_lbl.setText(soft_breakable(name))
         self._file_name_lbl.setToolTip(name)   # 복사용 원본(ZWSP 없는 이름)
-        self._file_meta_lbl.setText("아래 버튼을 눌러 교정 분석을 시작하세요.")
+        pdf = is_pdf(file_path)
+        self._file_icon.set_icon_name("pdf" if pdf else "hwp")
+        self._file_meta_lbl.setText(
+            "PDF 원고 — 결과물은 PDF (주석)으로 만듭니다.\n아래 버튼을 눌러 교정 분석을 시작하세요."
+            if pdf else "아래 버튼을 눌러 교정 분석을 시작하세요.")
         self._dropzone.setVisible(False)
         self._file_card.setVisible(True)
 
@@ -498,6 +510,11 @@ class SetupPanel(QWidget):
         #     "한글 파일을 안 고친다"만 뜻하며, 어느 산출물인지는 구분하지 못한다.
         #     새 분기를 bool로 만들지 말고 `output_mode`를 볼 것.
         self._output_mode  = "hwp"
+        # ★원고 종류 — "hwp" | "pdf". PDF 원고는 읽기 전용이라 결과물을 'PDF (주석)' 하나로
+        #   잠근다(사용자 지시 2026-12-06). 잠그기 전 고른 값은 기억해 두었다가 한글 원고로
+        #   돌아오면 되돌린다.
+        self._source_kind  = "hwp"
+        self._mode_before_pdf = None
         # 한글 본문 글자를 **실제로 바꾸는** 모드(정오표 토글을 잠그지 않는 쪽).
         #   ⚠ apply_worker.MODIFY_MODES와 같은 집합이어야 한다.
         # 사전 원문 스크리닝은 이제 항상 켜지는 기본 동작이다(옵트인 토글 폐지).
@@ -617,9 +634,11 @@ class SetupPanel(QWidget):
         irow = QHBoxLayout()
         irow.setContentsMargins(0, 0, 0, 0)
         irow.setSpacing(4)
+        card._icons = []
         for nm in names:
-            irow.addWidget(IconLabel(nm, role="text_muted" if locked else "accent",
-                                     size=20))
+            ic = IconLabel(nm, role="text_muted" if locked else "accent", size=20)
+            card._icons.append(ic)
+            irow.addWidget(ic)
         trow.addLayout(irow)
         trow.addWidget(label(title, role="h2"))
         if badge_text:
@@ -726,8 +745,51 @@ class SetupPanel(QWidget):
         lay.setSpacing(_ROW_GAP)
         return lay
 
+    # PDF 원고가 고를 수 있는 결과물(apply_worker.ApplyWorker.PDF_SOURCE_MODES 중 화면에 내는 것).
+    #   정오표는 PDF 주석과 **함께 항상** 만들어지므로 따로 고르게 하지 않는다.
+    PDF_SOURCE_CARDS = ("pdf",)
+
+    def set_source_kind(self, kind: str):
+        """원고 종류에 맞춰 결과물 카드를 잠그거나 푼다 — 원고를 고를 때마다 부른다.
+
+        ★PDF 원고는 글자를 바꿀 수도 메모를 달 수도 없다. 그래서 결과물은 'PDF (주석)'
+          하나로 고정하고(정오표는 늘 함께 나온다), 나머지 카드는 잠금 표시로 그린다.
+        """
+        kind = "pdf" if kind == "pdf" else "hwp"
+        if kind == self._source_kind:
+            return
+        self._source_kind = kind
+        if kind == "pdf":
+            self._mode_before_pdf = self._output_mode
+            target = "pdf"
+        else:
+            target = self._mode_before_pdf or self._output_mode
+            self._mode_before_pdf = None
+        for m, card in self._out_cards.items():
+            lock = kind == "pdf" and m not in self.PDF_SOURCE_CARDS
+            card.setProperty("locked", "true" if lock else "false")
+            card.setCursor(Qt.ArrowCursor if lock else Qt.PointingHandCursor)
+            card.setToolTip("PDF 원고는 PDF (주석)만 만들 수 있습니다" if lock else "")
+            # 원색 파일형식 아이콘은 role 색이 먹지 않는다(_OUTPUT_CARDS 주석) — 투명도로 흐린다.
+            for ic in getattr(card, "_icons", ()):
+                if lock:
+                    eff = QGraphicsOpacityEffect(ic)
+                    eff.setOpacity(0.35)
+                    ic.setGraphicsEffect(eff)
+                else:
+                    ic.setGraphicsEffect(None)
+            restyle(card)
+        self._output_mode = None        # 아래 선택이 같은 값이어도 다시 그리게
+        self._select_output_mode(target)
+
+    def source_kind(self) -> str:
+        return self._source_kind
+
     def _select_output_mode(self, mode: str):
         if mode not in self._out_cards or self._output_mode == mode:
+            return
+        # ⚠ 잠금 관문은 여기 하나다 — 카드 클릭 외의 경로로도 잠긴 값을 고를 수 없게.
+        if self._source_kind == "pdf" and mode not in self.PDF_SOURCE_CARDS:
             return
         self._output_mode = mode
         for m, card in self._out_cards.items():

@@ -13,6 +13,7 @@ from array import array
 from PySide6.QtCore import QThread, Signal
 
 from core import Correction, HwpEditor
+from core import pdf_source
 from core.models import HL_DICT, occurrence_skipped
 
 
@@ -157,11 +158,17 @@ class ApplyWorker(QThread):
         # ★'교정본+메모' 추가 실행 — 입력 파일이 **이미 치환된 교정본**이라는 뜻.
         #   그 경우 치환 단계를 건너뛰고 메모만 단다(같은 자리를 두 번 고치지 않는다).
         self.source_is_corrected = bool((options or {}).get("source_is_corrected"))
+        # ★원본이 PDF인가 — 그러면 글자를 바꾸거나 메모를 달 수 없다(읽기 전용 원본).
+        #   만들 수 있는 결과물은 PDF 주석과 정오표뿐이다(`PDF_SOURCE_MODES`).
+        self.source_pdf  = pdf_source.is_pdf(file_path)
         self._stop       = threading.Event()
 
     # 한글 본문 글자를 **실제로 바꾸는** 모드. `applied`·`_occ_plan`·S3/S4 재분류가
     #   전부 이 집합을 기준으로 갈린다 — 새 모드를 더할 땐 여기부터 볼 것.
     MODIFY_MODES = ("hwp", "hwp_memo")
+    # 원본이 PDF일 때 만들 수 있는 결과물. 설정 화면이 이 밖의 카드를 잠그고, 여기서 한 번 더
+    #   막는다(결과 화면 '결과물 추가'·옛 저장본 등 다른 길로 들어와도 원본을 건드리지 않게).
+    PDF_SOURCE_MODES = ("pdf", "errata")
 
     @staticmethod
     def _resolve_mode(options: dict) -> str:
@@ -205,6 +212,10 @@ class ApplyWorker(QThread):
         #       real_corrections=0   → 그냥 고칠 게 없는 실행.
         mode = self.output_mode
         errata_only = self.errata_only
+        if self.source_pdf and mode not in self.PDF_SOURCE_MODES:
+            self.error.emit("PDF 원고로는 'PDF (주석)'과 '정오표'만 만들 수 있습니다.\n"
+                            "한글 교정본·메모본은 한글(.hwp/.hwpx) 원고에서 만드세요.")
+            return
         # 실제로 '치환'을 보낼 목록. 교정본 모드가 아니면 비운다 — `real_corrections`
         #   자체는 '수락한 실제 교정'이라는 뜻 그대로 두어야 집계·로그가 진실을 말한다.
         #   ⚠ 'hwp_memo' 추가 실행(source_is_corrected)은 입력이 이미 교정본이라
@@ -295,7 +306,8 @@ class ApplyWorker(QThread):
         style_marked_cnt = 0
 
         if need_editor:
-            self.progress.emit(10, "HWP 파일 열기 중…")
+            self.progress.emit(10, "PDF 원고 읽는 중…" if self.source_pdf
+                               else "HWP 파일 열기 중…")
             editor = None
             try:
                 editor = HwpEditor(self.file_path, logger=log)
@@ -392,6 +404,9 @@ class ApplyWorker(QThread):
                     if self._stop.is_set():
                         return
 
+                elif mode == "pdf" and self.source_pdf:
+                    pass        # PDF 원고 — 변환할 것이 없다. 주석은 아래에서 원고 위에 바로 단다.
+
                 elif mode == "pdf" and not self._stop.is_set():
                     out_pdf = self._run_pdf_export(editor, log)
 
@@ -416,7 +431,10 @@ class ApplyWorker(QThread):
         # ── PDF 주석 — 한/글을 닫은 **뒤에** 판다 ────────────────────────────
         #   PDF 파일이 완전히 닫힌 상태에서 열어야 하고, 이 단계는 순수 파이썬이라
         #   COM 세션을 붙들고 있을 이유가 없다.
-        if mode == "pdf" and out_pdf and not self._stop.is_set():
+        if mode == "pdf" and self.source_pdf and not self._stop.is_set():
+            pdf_report = self._run_pdf_source_annotate(annot_targets, log)
+            out_pdf = pdf_report.get("pdf") or ""
+        elif mode == "pdf" and out_pdf and not self._stop.is_set():
             pdf_report = self._run_pdf_annotate(out_pdf, annot_targets, log,
                                                 pages_by_original)
 
@@ -492,6 +510,8 @@ class ApplyWorker(QThread):
                         "used_dict":       True,
                         "deep_screening":  self.options.get("deep_screening", False),
                         "output_mode":     mode,
+                        # PDF 원고면 '쪽'이 곧 PDF 쪽이다(별도 'PDF 쪽' 칸이 없다).
+                        "source_kind":     "pdf" if self.source_pdf else "hwp",
                     },
                 )
             except Exception as exc:
@@ -558,6 +578,7 @@ class ApplyWorker(QThread):
             "flagged":      len(flag_accepted),   # 기록된 검수(치환 없음) 항목 수
             # ── 한글 미반영 결과물 전용 수치 ─────────────────────────────
             "output_mode":  mode,
+            "source_kind":  "pdf" if self.source_pdf else "hwp",
             "errata_only":  errata_only,          # 파생값(하위 호환)
             "to_apply":     len(real_corrections) if errata_only else 0,   # 항목(건)
             "to_apply_occ": (sum(1 for r in errata_rows if r["outcome"] == "todo")
@@ -1315,6 +1336,102 @@ class ApplyWorker(QThread):
         self.progress.emit(85, "PDF 주석 완료")
         return rep
 
+    def _run_pdf_source_annotate(self, targets: list, log) -> dict:
+        """★PDF **원고** — 원고 PDF를 그대로 복제해 그 위에 주석을 단다(원고 무변경).
+
+        검수 화면의 등장 자리(`occ_rows`의 pos/end — 추출 텍스트 구간)를 `core.pdf_source`의
+        글자 대응표로 PDF 글자 번호로 바꿔 **찾기 없이** 단다(`pdf_annotator.annotate_spots`).
+        그러면 세 산출물 정합의 핵심 난제(같은 자리를 다시 찾기)가 생기지 않는다.
+
+        ⚠ 다시 판독한 글이 검수 화면의 글과 **글자 하나라도 다르면** 위치를 믿지 않는다
+          (판독기가 바뀐 뒤 이어서 한 검토 등). 그때는 한/글 PDF와 같은 **검색 방식**
+          (`pdf_annotator.annotate`)으로 내려간다 — 자리는 덜 정확해도 원고는 다치지 않는다.
+        """
+        try:
+            from output import pdf_annotator
+        except Exception as exc:
+            log(f"  [PDF] 주석 모듈을 불러오지 못했습니다: {exc}")
+            return {}
+        if not pdf_annotator.available():
+            log("  [PDF] 주석 라이브러리가 없어 주석을 달지 못했습니다")
+            self.warning.emit(
+                "PDF 주석 라이브러리를 불러오지 못해 주석 PDF를 만들지 못했습니다.\n"
+                f"({pdf_annotator.unavailable_reason()})")
+            return {}
+        try:
+            doc = pdf_source.extract_cached(self.file_path)
+        except Exception as exc:
+            log(f"  [PDF] 원고를 다시 읽지 못했습니다: {exc}")
+            self.warning.emit(f"PDF 원고를 다시 읽지 못해 주석을 달지 못했습니다: {exc}")
+            return {}
+
+        base, _ext = os.path.splitext(self.file_path)
+        out_pdf = base + "_주석.pdf"
+        pages = doc.pages_by_original([c["original"] for c in targets])
+        self.progress.emit(70, "PDF 주석 다는 중…")
+
+        if self.full_text and doc.text != self.full_text:
+            log("  [PDF] 원고 판독 결과가 검토 때와 달라 위치 대신 검색으로 주석을 답니다")
+            located = pages
+            items = [{
+                "original":  c["original"],
+                "corrected": self._corrected_of(c),
+                "reason":    c.get("reason", ""),
+                "category":  c.get("category", ""),
+                "occ_total": int(c.get("occurrences") or 0),
+                "doc_occ":   len(located.get(c["original"]) or ()),
+                "skip_occurrences": self._annot_skip_for(c),
+            } for c in targets]
+            try:
+                rep = pdf_annotator.annotate(self.file_path, items, out_path=out_pdf,
+                                             logger=log)
+            except Exception as exc:
+                log(f"  [PDF] 주석 실패: {exc}")
+                self.warning.emit(f"PDF 주석 실패: {exc}")
+                return {}
+            log(f"  [PDF] 주석 {rep.get('annotated', 0)}곳 · 항목 {rep.get('items', 0)}건")
+            return rep
+
+        spots = []
+        no_pos = 0
+        for c in targets:
+            orig = c["original"]
+            body = self._memo_text(c)
+            skip = set(self._annot_skip_for(c))
+            ci = self._ci_of().get(id(c))
+            occs = self._by_ci().get(ci) if ci is not None else None
+            if occs:
+                for j, r in enumerate(occs):
+                    k = r.get("occ", j)
+                    if k in skip or r.get("excluded") or r.get("shadowed"):
+                        continue
+                    pos, end = r.get("pos"), r.get("end")
+                    if pos is None or end is None or end <= pos:
+                        no_pos += 1
+                        continue
+                    spots.append({"original": orig, "k": k, "body": body,
+                                  "ranges": doc.char_ranges(pos, end)})
+            else:
+                # 검수 패널이 등장을 만들지 않은 교정(전자동) — 문서 등장 순 그대로.
+                for k, pos in enumerate(doc.find_all(orig)):
+                    if k in skip:
+                        continue
+                    spots.append({"original": orig, "k": k, "body": body,
+                                  "ranges": doc.char_ranges(pos, pos + len(orig))})
+        try:
+            rep = pdf_annotator.annotate_spots(self.file_path, spots, out_pdf, logger=log)
+        except Exception as exc:
+            log(f"  [PDF] 주석 실패: {exc}")
+            self.warning.emit(f"PDF 주석 실패: {exc}")
+            return {}
+        rep["pages_by_original"] = pages
+        log(f"  [PDF] 주석 {rep.get('annotated', 0)}곳 · 항목 {rep.get('items', 0)}건 "
+            "· 원고 글자 위치로 표시")
+        if no_pos:
+            log(f"  [PDF] 위치를 모르는 자리 {no_pos}곳 — 정오표로 확인 필요")
+        self.progress.emit(85, "PDF 주석 완료")
+        return rep
+
     @staticmethod
     def _no_apply_log(mode: str, real_corrections: list, flag_accepted: list) -> str:
         """치환 없이 끝나는 경우의 화면 로그 — **사유가 다르므로 문구도 다르다**.
@@ -1324,7 +1441,7 @@ class ApplyWorker(QThread):
         tag = {"errata": "정오표만", "memo": "메모", "pdf": "PDF 주석",
                "hwp_memo": "교정본+메모"}.get(mode, "정오표만")
         if mode not in ApplyWorker.MODIFY_MODES:
-            return (f"  [{tag}] 한글 파일을 수정하지 않습니다 "
+            return (f"  [{tag}] 원본 파일을 수정하지 않습니다 "
                     f"· 반영 필요 {len(real_corrections)}건 · 검수 {len(flag_accepted)}건")
         return (f"  [{tag}] 적용할 교정이 없습니다 "
                 f"· 검수 {len(flag_accepted)}건 기록")

@@ -1784,7 +1784,11 @@ class ResultPanel(QWidget):
             return None
         arts = self._artifact_rows()
         produced = self._produced_modes()
-        remaining = [m for m in self._OUT_ORDER if m not in produced]
+        # ★PDF 원고로는 한글 결과물을 만들 수 없다 — 버튼은 자리를 지키되 잠근다.
+        unavailable = (set(self._HWP_ONLY_OUTPUTS)
+                       if (self._result or {}).get("source_kind") == "pdf" else set())
+        remaining = [m for m in self._OUT_ORDER
+                     if m not in produced and m not in unavailable]
         if not arts and not remaining:
             return None
 
@@ -1834,7 +1838,8 @@ class ResultPanel(QWidget):
                 px=13, color="text_sub", weight=500, wrap=True))
             right.addSpacing(2)
         for m in self._OUT_ORDER:
-            right.addWidget(self._extra_add_button(m, done=m in produced))
+            right.addWidget(self._extra_add_button(m, done=m in produced,
+                                                   unavailable=m in unavailable))
         right.addStretch(1)
         rw = _twidget()
         rw.setLayout(right)
@@ -1852,8 +1857,11 @@ class ResultPanel(QWidget):
     #     46px로 지정한 버튼이 24px로 찌그러져 아이콘이 버튼을 꽉 채웠다(실측).
     _ADD_BTN_H = 46
     _ADD_BTN_W = 158
+    # 원고가 한글 파일이어야 만들 수 있는 결과물(PDF 원고에서는 잠근다).
+    _HWP_ONLY_OUTPUTS = ("hwp", "hwp_memo", "memo")
 
-    def _extra_add_button(self, mode: str, done: bool = False) -> QPushButton:
+    def _extra_add_button(self, mode: str, done: bool = False,
+                          unavailable: bool = False) -> QPushButton:
         """'결과물 추가' 버튼 한 개 — 파일 형식 원색 아이콘 + 설정 화면과 같은 이름.
 
         `done`=이미 만들어진 결과물. 목록에서 빼지 않고 **비활성 상태로 남긴다**
@@ -1873,8 +1881,10 @@ class ResultPanel(QWidget):
 
         b = QPushButton("  " + name)
         b.setObjectName("outAddBtn")
-        b.setCursor(Qt.ArrowCursor if done else Qt.PointingHandCursor)
-        b.setToolTip("이미 만들어진 결과물입니다." if done else desc)
+        b.setCursor(Qt.ArrowCursor if (done or unavailable) else Qt.PointingHandCursor)
+        b.setToolTip("이미 만들어진 결과물입니다." if done else
+                     "PDF 원고로는 만들 수 없는 결과물입니다 (한글 원고 전용)." if unavailable
+                     else desc)
         # ⚠ 이름이 하나면 정사각, 목록이면 이어 붙인 **가로로 긴** 그림이다.
         #   QSize를 같이 맞춰 주지 않으면 Qt가 22×22에 욱여넣어 찌그러뜨린다.
         names = (icon,) if isinstance(icon, str) else tuple(icon)
@@ -1907,7 +1917,7 @@ class ResultPanel(QWidget):
             f"QPushButton#outAddBtn:pressed {{ background:{prs}; }}"
             f"QPushButton#outAddBtn:disabled {{ color:{pal['text_dim']}; "
             f"background:{dis_bg}; border-color:{dis_bd}; }}")
-        b.setEnabled(not done and not self._extra_busy)
+        b.setEnabled(not done and not unavailable and not self._extra_busy)
         # ⚠ `clicked`는 checked(bool)를 넘긴다 — `lambda mm=mode:`로 쓰면 mm이 True로
         #   덮인다(위 폴더 열기 버튼과 같은 함정).
         b.clicked.connect(lambda *_a, mm=mode:

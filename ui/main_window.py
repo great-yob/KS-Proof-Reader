@@ -40,6 +40,7 @@ from ui.workers.apply_worker import ApplyWorker
 from ui.styles import theme
 from core import ConfigLoader
 from core import review_session
+from core.pdf_source import is_pdf
 
 
 # ── 프레임리스 창 컨트롤(Win32 NCHITTEST) 상수 ───────────────
@@ -395,7 +396,7 @@ class MainWindow(QMainWindow):
         can_start = has_file and has_scope
         
         if not has_file:
-            msg = "옵션을 설정하고, 교정할 한글 원고 파일을 선택하세요"
+            msg = "옵션을 설정하고, 교정할 원고 파일(한글·PDF)을 선택하세요"
         elif not has_scope:
             msg = "교정 범위를 1개 이상 선택하세요"
         else:
@@ -421,6 +422,7 @@ class MainWindow(QMainWindow):
         
         if not file_path:
             self.file_panel.set_file("")
+            self.setup_panel.set_source_kind("hwp")
             self.activity.log("파일 선택 취소됨")
             if self._phase != "setup":
                 self._reset()
@@ -430,6 +432,8 @@ class MainWindow(QMainWindow):
             
         name = os.path.basename(file_path)
         self.file_panel.set_file(file_path)
+        # ★PDF 원고는 결과물이 'PDF (주석)' 하나로 잠긴다(SetupPanel.set_source_kind).
+        self.setup_panel.set_source_kind("pdf" if is_pdf(file_path) else "hwp")
         self.activity.log(f"파일 선택: {name}")
         self._show_phase("setup")
 
@@ -750,6 +754,11 @@ class MainWindow(QMainWindow):
 
         self._file_path = path
         self.file_panel.set_file(path)
+        self.setup_panel.set_source_kind("pdf" if is_pdf(path) else "hwp")
+        if is_pdf(path) and opts.get("output_mode") not in ("pdf", "errata"):
+            # PDF 원고로는 한글 결과물을 만들 수 없다 — 옛 저장본·다른 경로로 들어와도 막는다.
+            opts["output_mode"] = "pdf"
+            opts["gen_errata"] = True
         self._options = opts
         self._extracted_text = payload.get("text") or ""
         self._page_count = payload.get("page_count")
@@ -1306,8 +1315,13 @@ class MainWindow(QMainWindow):
             return
         if not self._file_path or not os.path.exists(self._file_path):
             self._warn_popup("원본 파일 없음",
-                             "결과물을 추가하려면 원본 한글 파일이 그대로 있어야 합니다.\n"
+                             "결과물을 추가하려면 원본 파일이 그대로 있어야 합니다.\n"
                              "파일이 이동·삭제되었는지 확인해 주세요.")
+            return
+        if is_pdf(self._file_path) and mode not in ("pdf", "errata"):
+            # PDF 원고로는 한글 결과물을 만들 수 없다(결과 화면도 그 버튼을 잠근다).
+            self._warn_popup("PDF 원고",
+                             "PDF 원고로는 PDF (주석)과 정오표만 만들 수 있습니다.")
             return
         # ★1차 적용에 넘긴 **사본**을 쓴다(불변식②) — 적용 뒤 검토 화면에서 결정을 바꿨어도
         #   그것은 '다시 적용'의 몫이고, 결과물 추가는 지금 화면의 결과와 같은 결정이어야 한다.
@@ -1592,6 +1606,7 @@ class MainWindow(QMainWindow):
         self._consistency_logged = False
         self._result = {}
         self.file_panel.set_file("")
+        self.setup_panel.set_source_kind("hwp")
         self.attach_panel.set_dict("")
         self.activity.clear()
         self.rail.reset()

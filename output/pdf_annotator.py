@@ -1,8 +1,12 @@
 """
-output/pdf_annotator.py — 한/글이 만든 PDF에 교정 주석 달기
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-결과물 축 `output_mode="pdf"`의 2단계. 1단계(한/글 → PDF)는 브리지가 하고,
-여기서는 **원고를 건드리지 않고** PDF 위에만 주석을 얹는다.
+output/pdf_annotator.py — PDF에 교정 주석 달기
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+결과물 축 `output_mode="pdf"`. 길이 둘이다:
+  · 한글 원고 — 1단계(한/글 → PDF)는 브리지가 하고, 여기서 원문을 **검색해** 주석을
+    얹는다(`annotate`). 아래 머리말의 함정은 전부 이 길의 것이다.
+  · PDF 원고 — 추출 텍스트가 PDF에서 나왔으므로 자리를 **이미 안다**. 검색 없이 글자
+    위치로 곧장 단다(`annotate_spots` · `core.pdf_source`).
+어느 길이든 **원고를 건드리지 않고** 새 PDF 위에만 주석을 얹는다.
 
 ★**교정 한 자리 = 주석 한 개.** `Highlight`(원문 위 형광) **하나**에 `/Contents`로
   원문→교정문·사유를 실어 보낸다 — 뷰어의 주석 목록에서 '텍스트 강조' 한 줄로 뜨고,
@@ -405,6 +409,124 @@ def annotate(pdf_path: str, items: list, out_path: str = None,
         "break_dropped":   break_dropped,
         "pages_by_original": pages_by_original,
         # {원문: [주석을 실제로 단 등장 인덱스…]} — 정오표가 '못 단 자리'를 적는 근거
+        "marked_occ": marked_occ,
+    }
+
+
+def annotate_spots(pdf_path: str, spots: list, out_path: str, logger=None) -> dict:
+    """★PDF **원고**에 교정 주석을 단다 — 찾기 없이 **글자 위치로** 곧장 간다.
+
+    원고가 PDF이면 검수 화면의 등장 자리(추출 텍스트의 구간)가 `core.pdf_source`의
+    글자 대응표를 거쳐 곧 PDF 글자 번호다. 그래서 `annotate`의 검색·머리말 거르기·
+    띄어쓰기 검증·등장 정합(§_align_occurrences)이 **하나도 필요 없다** — 그 단계들이
+    풀던 '같은 자리를 다시 찾기' 문제가 애초에 생기지 않는다.
+
+    spots: [{"original": 원문, "k": 등장 번호, "body": 주석 본문,
+             "ranges": [(쪽 0-based, pdfium 글자 시작, 끝), …]}, …]
+      ranges가 두 쪽에 걸치면(쪽을 넘어간 낱말) 쪽마다 형광 하나씩 달고 둘 다 같은 본문을
+      싣는다. 그래도 **한 자리**로 센다.
+
+    반환: annotate와 같은 열쇠 — {"pdf", "annotated"(자리 수), "items"(원문 수),
+           "missing"(표시 못 한 원문), "warnings", "marked_occ": {원문: [k…]}}
+    """
+    libs = _load_libs()
+    if libs is None:
+        raise RuntimeError(
+            "PDF 주석 라이브러리를 불러오지 못했습니다 "
+            f"(pypdfium2 / pypdf): {_IMPORT_ERROR}")
+    (pdfium, pypdf, Highlight, ArrayObject, FloatObject,
+     NameObject, TextStringObject) = libs
+    log = logger or (lambda *_a, **_k: None)
+
+    # ── 1) 글자 구간 → 쪽별 사각형 ─────────────────────────────────
+    plan = []            # [(spot, [(쪽, [사각형…])…])]
+    no_rect = 0
+    pdf = pdfium.PdfDocument(pdf_path)
+    tps = {}
+    try:
+        for sp in spots:
+            parts = {}
+            for page, s, e in sp.get("ranges") or ():
+                if e <= s:
+                    continue
+                tp = tps.get(page)
+                if tp is None:
+                    tp = tps[page] = pdf[page].get_textpage()
+                try:
+                    n = tp.count_rects(s, e - s)
+                    rects = [tp.get_rect(i) for i in range(n)]
+                except Exception:
+                    rects = []
+                rects = [r for r in rects if r[2] - r[0] > 0.01 and r[3] - r[1] > 0.01]
+                if rects:
+                    parts.setdefault(page, []).extend(rects)
+            if parts:
+                plan.append((sp, sorted(parts.items())))
+            else:
+                no_rect += 1
+    finally:
+        for tp in tps.values():
+            try:
+                tp.close()
+            except Exception:
+                pass
+        try:
+            pdf.close()
+        except Exception:
+            pass
+
+    # ── 2) 주석 쓰기 ──────────────────────────────────────────────
+    writer = pypdf.PdfWriter(clone_from=pdf_path)
+    now = _pdf_date()
+    marked_occ = {}
+    n_annot = 0
+    for sp, parts in plan:
+        ok = False
+        for page, rects in parts:
+            left = min(r[0] for r in rects)
+            bottom = min(r[1] for r in rects)
+            right = max(r[2] for r in rects)
+            top = max(r[3] for r in rects)
+            quads = []
+            for l, b, r, t in rects:       # 줄마다 사각형 하나 — 두 줄에 걸친 낱말도 정확히
+                quads.extend((l, t, r, t, l, b, r, b))
+            try:
+                hl = Highlight(
+                    rect=(left, bottom, right, top),
+                    quad_points=ArrayObject([FloatObject(v) for v in quads]),
+                    highlight_color=_HL_COLOR,
+                )
+                hl[NameObject("/Contents")] = TextStringObject(sp.get("body", ""))
+                hl[NameObject("/T")] = TextStringObject(_ANNOT_AUTHOR)
+                hl[NameObject("/M")] = TextStringObject(now)
+                hl[NameObject("/CreationDate")] = TextStringObject(now)
+                writer.add_annotation(page_number=page, annotation=hl)
+                ok = True
+            except Exception as exc:
+                log(f"  [PDF] 주석 실패: {exc}")
+        if ok:
+            marked_occ.setdefault(sp.get("original", ""), []).append(sp.get("k", 0))
+            n_annot += 1
+
+    tmp = out_path + ".__tmp__"
+    with open(tmp, "wb") as f:
+        writer.write(f)
+    try:
+        writer.close()
+    except Exception:
+        pass
+    os.replace(tmp, out_path)
+
+    if no_rect:
+        # ⚠ 조용한 드롭 금지 — 글자는 있는데 상자가 없는 자리(보이지 않는 글자 등).
+        log(f"  [PDF] 글자 상자가 없어 표시하지 못한 자리 {no_rect}곳")
+    origs = {sp.get("original", "") for sp in spots}
+    return {
+        "pdf":        out_path,
+        "annotated":  n_annot,
+        "items":      len({sp.get("original", "") for sp, _p in plan}),
+        "missing":    sorted(o for o in origs if o not in marked_occ),
+        "warnings":   [],
         "marked_occ": marked_occ,
     }
 

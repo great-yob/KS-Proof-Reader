@@ -185,7 +185,9 @@ def _build_sheet(wb: Workbook, title: str, subtitle: str,
     ws = wb.create_sheet(title)
 
     # PDF 주석 모드에서만 6번째 칸이 붙는다(위 _PDF_HEADER 주석).
-    with_pdf = (options or {}).get("output_mode") == "pdf"
+    #   ★원고가 PDF면 붙이지 않는다 — 그때는 ①'쪽'이 곧 PDF 쪽이라 두 칸이 같은 값이다.
+    src_pdf = (options or {}).get("source_kind") == "pdf"
+    with_pdf = (options or {}).get("output_mode") == "pdf" and not src_pdf
     headers = list(_HEADERS) + ([_PDF_HEADER] if with_pdf else [])
     last_col = chr(ord("A") + len(headers) - 1)
 
@@ -313,6 +315,9 @@ def _build_sheet(wb: Workbook, title: str, subtitle: str,
     note_txt = ("※ '쪽'은 한/글 쪽 번호입니다 — 한/글에서 Alt+G(쪽 찾아가기)에 "
                 "그대로 입력하면 해당 위치로 이동합니다. "
                 "'—'는 쪽 번호를 확인하지 못한 항목입니다.")
+    if src_pdf:
+        note_txt = ("※ '쪽'은 PDF 원고의 물리 쪽 번호입니다(첫 장 = 1쪽) — 책에 인쇄된 "
+                    "쪽 번호와 다를 수 있습니다. '—'는 쪽 번호를 확인하지 못한 항목입니다.")
     if with_pdf:
         # ⚠ 두 쪽 번호가 다르다는 것을 **정오표 안에서** 말해 준다. 안 그러면 편집자가
         #   둘이 어긋난 것을 도구의 오류로 읽는다.
