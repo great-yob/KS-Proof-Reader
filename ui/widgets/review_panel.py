@@ -15,7 +15,9 @@ ui/widgets/review_panel.py — 교정 항목 검토 패널
 적용 실행은 워크스페이스 footer가 트리거한다.
 """
 
+import bisect
 import html
+import re
 import time
 
 from PySide6.QtCore import Qt, Signal, QTimer, QRect, QSize, QPoint, QEvent
@@ -122,6 +124,10 @@ class _Occupancy:
 
     def take(self, s: int, e: int):
         self._m[s:e] = b"\x01" * (e - s)
+
+
+# 표 칸 안에서는 문단 경계(추출의 '\n\n' → <br><br>)를 한 줄바꿈으로 좁힌다(`_render_span` compact).
+_BR_PAIR = re.compile(r"(?:<br>){2}")
 
 
 # ZWSP 소프트 줄바꿈은 설정 화면(긴 파일명)도 쓰므로 components.soft_breakable로 옮겼다.
@@ -687,6 +693,7 @@ class ReviewPanel(QWidget):
         self._options = {}
         self._full_text = ""
         self._note_ranges = []     # 각주 구간(표시 구분용 — 오프셋은 불변)
+        self._tables = []          # 표 배치(표시 전용 — core/hwp_tables)
         # 등장 식별자 — 카드/미리보기 앵커는 **등장의 목록 인덱스가 아니라 uid**로 묶는다.
         #   인덱스로 묶으면 역방향 교정 합류(_apply_unify)로 목록이 재정렬될 때마다 모든
         #   카드의 id가 어긋나 '전량 재생성' 말고는 정합을 맞출 방법이 없었다(성능 원인).
@@ -1468,15 +1475,18 @@ class ReviewPanel(QWidget):
     # 공개 API
     # ══════════════════════════════════════════════
     def load(self, corrections, options, file_name="", full_text="",
-             footnote_lines=None):
-        self._reset_document(options, full_text, footnote_lines)
+             footnote_lines=None, tables=None):
+        self._reset_document(options, full_text, footnote_lines, tables)
         self._corrections = self._sort_by_position(corrections)
         self._build_occurrences()
         self._show_document()
 
-    def _reset_document(self, options, full_text, footnote_lines):
+    def _reset_document(self, options, full_text, footnote_lines, tables=None):
         """새 문서를 받기 전 문서 단위 상태를 비운다(load·restore_state 공용)."""
         self._full_text = full_text or ""
+        # 표 배치(core/hwp_tables.table_layout) — 미리보기가 표 구간을 셀 격자로 그린다. **표시 전용**:
+        #   본문·오프셋·등장은 그대로다. 본문 밖·겹침·순서가 어긋난 배치는 버린다(그 표는 줄 글로).
+        self._tables = self._valid_tables(tables, len(self._full_text))
         # 각주에서 실려 온 줄의 **문자 오프셋 구간**. HWP 추출은 각주 텍스트를 본문 문장
         #   한가운데에 실어 오므로(…'TLS 1.3' / [각주] / '을 적용해…'), 표시를 구분하지
         #   않으면 사용자가 각주를 문장의 일부로 읽는다(사용자 보고 2026-07-30).
@@ -1544,7 +1554,31 @@ class ReviewPanel(QWidget):
             "fam": fam,
         }
 
-    def restore_state(self, state: dict, options, full_text="", footnote_lines=None):
+    @staticmethod
+    def _valid_tables(tables, n):
+        out, last = [], 0
+        for t in sorted(tables or [], key=lambda t: t.get("start", -1)):
+            try:
+                s, e, cells = t["start"], t["end"], t["cells"]
+                if not (last <= s < e <= n) or not cells:
+                    continue
+                if cells[0]["start"] != s or cells[-1]["end"] != e or any(
+                        a["end"] != b["start"] for a, b in zip(cells, cells[1:])):
+                    continue                        # 칸 구간이 표를 빈틈없이 나누지 않는다
+                if any(c["start"] > c["end"] for c in cells):
+                    continue
+                if any(c["r"] < 0 or c["c"] < 0 or c["rs"] < 1 or c["cs"] < 1
+                       or c["r"] + c["rs"] > t["rows"] or c["c"] + c["cs"] > t["cols"]
+                       for c in cells):
+                    continue
+            except (KeyError, TypeError):
+                continue
+            out.append(t)
+            last = e
+        return out
+
+    def restore_state(self, state: dict, options, full_text="", footnote_lines=None,
+                      tables=None):
         """`export_state` 스냅숏으로 검토 화면을 되살린다.
 
         스냅숏이 본문과 맞지 않으면 **패널을 건드리기 전에** ValueError를 낸다 — 틀린 자리에
@@ -1567,7 +1601,7 @@ class ReviewPanel(QWidget):
         if cors and not occs:
             raise ValueError("등장 목록이 비어 있습니다")
 
-        self._reset_document(options, text, footnote_lines)
+        self._reset_document(options, text, footnote_lines, tables)
         self._corrections = cors
         self._occ = []
         for o in occs:
@@ -3596,36 +3630,134 @@ class ReviewPanel(QWidget):
             occupied.take(s, e)
         chosen.sort(key=lambda o: o["pos"])
 
-        hl = self._hl_colors()
+        ctx = {"chosen": chosen, "starts": [o["pos"] for o in chosen],
+               "hl": self._hl_colors(), "active": self._active_occ_id, "original": original}
         parts, cursor = [], 0
-        active = self._active_occ_id
-        for o in chosen:
-            i = o["uid"]        # 앵커 id = 등장 uid(목록 인덱스가 아니다)
-            s, e = o["pos"], o["end"]
-            if cursor < s:
-                parts.append(self._escape_body(text[cursor:s], cursor))
-            is_active = (i == active)
-            st = o["status"]
-            
-            if st == "accepted":
-                bg, fg, weight = hl["accepted_active"] if is_active else hl["accepted"]
-                shown_text = html.escape(o["c"].get("corrected", "")) if not original else self._escape_text(text[s:e])
-            elif st == "rejected":
-                bg, fg, weight = hl["rejected_active"] if is_active else hl["rejected"]
-                shown_text = self._escape_text(text[s:e])
-            else:
-                bg, fg, weight = hl["pending_active"] if is_active else hl["pending"]
-                shown_text = self._escape_text(text[s:e])
+        tables = self._drawable_tables(chosen, ctx["starts"])
+        for t in tables:
+            # 표 앞뒤의 줄바꿈은 걷는다 — 표가 블록이라 그 줄바꿈은 빈 줄만 만든다(글자는 아니다).
+            parts.append(self._render_span(cursor, t["start"], ctx, trim_tail=True,
+                                           trim_head=cursor > 0))
+            parts.append(self._render_table(t, ctx))
+            cursor = t["end"]
+        parts.append(self._render_span(cursor, len(text), ctx, trim_head=bool(tables)))
+        return (f'<div style="{self._body_style()}">{"".join(parts)}</div>')
 
-            parts.append(
-                f'<a name="c{i}" href="cid:{i}" style="text-decoration:none;">'
+    def _occ_html(self, o, ctx) -> str:
+        """강조 하나(등장) — 앵커 id = 등장 uid(목록 인덱스가 아니다)."""
+        text, hl = self._full_text, ctx["hl"]
+        i = o["uid"]
+        s, e = o["pos"], o["end"]
+        is_active = (i == ctx["active"])
+        st = o["status"]
+        if st == "accepted":
+            bg, fg, weight = hl["accepted_active"] if is_active else hl["accepted"]
+            shown_text = (html.escape(o["c"].get("corrected", "")) if not ctx["original"]
+                          else self._escape_text(text[s:e]))
+        elif st == "rejected":
+            bg, fg, weight = hl["rejected_active"] if is_active else hl["rejected"]
+            shown_text = self._escape_text(text[s:e])
+        else:
+            bg, fg, weight = hl["pending_active"] if is_active else hl["pending"]
+            shown_text = self._escape_text(text[s:e])
+        return (f'<a name="c{i}" href="cid:{i}" style="text-decoration:none;">'
                 f'<span style="background:{bg}; padding:1px 4px; '
                 f'border-radius:4px; color:{fg}; font-weight:{weight};">'
                 f'{shown_text}</span></a>')
-            cursor = e
-        if cursor < len(text):
-            parts.append(self._escape_body(text[cursor:], cursor))
-        return (f'<div style="{self._body_style()}">{"".join(parts)}</div>')
+
+    def _render_span(self, a: int, b: int, ctx, trim_head=False, trim_tail=False,
+                     compact=False) -> str:
+        """본문 [a, b) — 비강조 글과 강조(등장)를 차례로. 강조는 구간 안에 통째로 든 것만 온다
+        (표 칸 경계를 넘는 강조가 있는 표는 `_drawable_tables`가 줄 글로 돌린다).
+
+        trim_head/trim_tail: 구간 머리·꼬리의 공백(줄바꿈)을 **표시에서만** 걷는다 — 강조 안으로는
+        들어가지 않는다. compact: 표 칸 안 — 문단 경계(빈 줄)를 한 줄바꿈으로 좁힌다.
+        """
+        text, chosen, starts = self._full_text, ctx["chosen"], ctx["starts"]
+        lo = bisect.bisect_left(starts, a)
+        hi = bisect.bisect_left(starts, b)
+        occs = chosen[lo:hi]
+        if trim_head:
+            stop = occs[0]["pos"] if occs else b
+            while a < stop and text[a].isspace():
+                a += 1
+        if trim_tail:
+            stop = occs[-1]["end"] if occs else a
+            while b > stop and text[b - 1].isspace():
+                b -= 1
+        parts, cursor = [], a
+        for o in occs:
+            s = o["pos"]
+            if cursor < s:
+                parts.append(self._escape_body(text[cursor:s], cursor))
+            parts.append(self._occ_html(o, ctx))
+            cursor = o["end"]
+        if cursor < b:
+            parts.append(self._escape_body(text[cursor:b], cursor))
+        out = "".join(parts)
+        return _BR_PAIR.sub("<br>", out) if compact else out
+
+    def _drawable_tables(self, chosen, starts):
+        """이번 렌더에서 **표로** 그릴 표(core/hwp_tables 배치 — 표시 전용).
+
+        강조(등장) 하나가 표 경계나 칸 경계를 가로지르면 그 표는 예전처럼 줄 글로 그린다 —
+        강조를 쪼개면 앵커·수락 표시가 둘로 갈린다. 등장·카드·오프셋은 표와 무관하다.
+        """
+        if not self._tables:
+            return []
+        out = []
+        for t in self._tables:
+            ok = True
+            k = bisect.bisect_left(starts, t["start"])
+            if k > 0 and chosen[k - 1]["end"] > t["start"]:
+                ok = False              # 표 머리를 가로지르는 강조
+            cells = t["cells"]
+            cstarts = [c["start"] for c in cells]
+            while ok and k < len(chosen) and chosen[k]["pos"] < t["end"]:
+                o = chosen[k]
+                j = bisect.bisect_right(cstarts, o["pos"]) - 1
+                while j > 0 and cells[j]["start"] == cells[j]["end"]:
+                    j -= 1              # 빈 칸(경계가 같은 칸)은 건너뛴다
+                if j < 0 or o["end"] > cells[j]["end"] or o["end"] > t["end"]:
+                    ok = False
+                k += 1
+            if ok:
+                out.append(t)
+        return out
+
+    def _render_table(self, t, ctx) -> str:
+        """표 하나 — 셀 구성(행·열·병합)만 살린다. 표선은 본문 글자색 1px 실선, 음영·글자 모양은
+        재현하지 않는다(사용자 결정 2026-12-06: '셀 구성만, 검은 선으로')."""
+        pal = current_palette()
+        line = pal["text"]
+        td = f"border:1px solid {line}; padding:2px 6px; vertical-align:top;"
+        # 칸 안 글 — 조금 작게·촘촘하게. 줄 간격은 글꼴 자연 높이의 비율이다(명조는 자연 높이가 이미
+        #   커서 150%면 본문만큼 벌어진다 — 실측). 표 칸 블록은 바깥 div의 줄 간격을 물려받지 않는다.
+        inner = "margin:0; line-height:120%; font-size:13px;"
+        anchored, covered = {}, set()
+        for c in t["cells"]:
+            anchored[(c["r"], c["c"])] = c
+            for r in range(c["r"], c["r"] + c["rs"]):
+                for k in range(c["c"], c["c"] + c["cs"]):
+                    covered.add((r, k))
+        out = [f'<table width="100%" cellspacing="0" cellpadding="4" border="1" '
+               f'style="border-collapse:collapse; border-color:{line}; '
+               f'margin-top:6px; margin-bottom:6px;">']
+        for r in range(t["rows"]):
+            out.append("<tr>")
+            for k in range(t["cols"]):
+                c = anchored.get((r, k))
+                if c is not None:
+                    span = (f' rowspan="{c["rs"]}"' if c["rs"] > 1 else "") + \
+                           (f' colspan="{c["cs"]}"' if c["cs"] > 1 else "")
+                    body = self._render_span(c["start"], c["end"], ctx, trim_head=True,
+                                             trim_tail=True, compact=True)
+                    out.append(f'<td{span} style="{td}"><p style="{inner}">{body}</p></td>')
+                elif (r, k) not in covered:
+                    out.append(f'<td style="{td}"></td>')   # 격자 빈자리(파일에 칸 없음)
+            out.append("</tr>")
+        out.append("</table>")
+        return "".join(out)
 
     @staticmethod
     def _body_style() -> str:

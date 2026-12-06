@@ -41,6 +41,7 @@ from ui.styles import theme
 from core import ConfigLoader
 from core import review_session
 from core.pdf_source import is_pdf
+from core.hwp_tables import table_layout
 
 
 # ── 프레임리스 창 컨트롤(Win32 NCHITTEST) 상수 ───────────────
@@ -541,6 +542,16 @@ class MainWindow(QMainWindow):
         """
         self._footnote_lines = list(footnote_lines or [])
 
+    @staticmethod
+    def _table_layout(path, text):
+        """검토 미리보기의 표 배치 — **표시 전용**(core/hwp_tables). 원고 파일을 직접 읽어 표 셀 구성을
+        추출 글 위치에 맞춘다. PDF 원고·판독/맞춤 실패는 빈 목록(그 표는 예전처럼 줄 글로 보인다).
+        본문·오프셋·카드·적용과 무관하다. 원고 하나에 0.1~0.25초(코퍼스 실측)라 메인 스레드에서 부른다.
+        """
+        if not path or not text or is_pdf(path):
+            return []
+        return table_layout(path, text)
+
     def _on_page_count(self, page_count):
         """문서 총 페이지 수(없으면 None) — 완료 대시보드 대표 수치용."""
         self._page_count = page_count
@@ -578,7 +589,9 @@ class MainWindow(QMainWindow):
             self.review_panel.load(corrections, self._options,
                                    os.path.basename(self._file_path),
                                    full_text=self._extracted_text,
-                                   footnote_lines=self._footnote_lines)
+                                   footnote_lines=self._footnote_lines,
+                                   tables=self._table_layout(self._file_path,
+                                                             self._extracted_text))
             self._begin_session(detected)
             self._start_apply()
             return
@@ -589,7 +602,8 @@ class MainWindow(QMainWindow):
         self.review_panel.load(corrections, self._options,
                                os.path.basename(self._file_path),
                                full_text=self._extracted_text,
-                               footnote_lines=self._footnote_lines)
+                               footnote_lines=self._footnote_lines,
+                               tables=self._table_layout(self._file_path, self._extracted_text))
 
         # 교정 N'건'(항목)이 본문 몇 '곳'(등장)에 해당하는지 한 줄로 연결 — 검토 단계의
         #   '수락 X / Y곳' 숫자(Y=등장)가 분석의 '교정 N건'(N=항목)과 왜 다른지 설명.
@@ -743,7 +757,8 @@ class MainWindow(QMainWindow):
             self.review_panel.restore_state(
                 payload["review"], opts,
                 full_text=payload.get("text") or "",
-                footnote_lines=payload.get("footnote_lines"))
+                footnote_lines=payload.get("footnote_lines"),
+                tables=self._table_layout(path, payload.get("text") or ""))
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             review_session.delete(sid)
             self.activity.log(f"[작업 복원] 실패 · 저장본 폐기 ({exc})", level="err")
