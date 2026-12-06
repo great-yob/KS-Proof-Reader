@@ -47,6 +47,15 @@ def main():
     except Exception:
         pass
 
+    # Windows 등록 정보(설정 > 설치된 앱의 버전·날짜)를 이 버전에 맞춘다 — 이 버전의
+    #   첫 실행에서 한 번만 쓰고(인앱 업데이트 직후 = 업데이트 날짜), 이후엔 표지 파일
+    #   하나만 읽는다. 개발 환경·zip 설치는 아무것도 하지 않고, 실패해도 시작을 막지 않는다.
+    try:
+        from core.updater import sync_arp_registration
+        sync_arp_registration()
+    except Exception:
+        pass
+
     # 백그라운드 스레드 연산 시 메인(UI) 스레드의 GIL 확보 빈도를 극대화하여 프레임 드랍 방지
     sys.setswitchinterval(0.001)
 
