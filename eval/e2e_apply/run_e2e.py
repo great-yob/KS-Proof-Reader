@@ -129,6 +129,10 @@ def _drive(src: str, work: str, m: dict) -> None:
     mw.MainWindow._offer_last_session = lambda self: None
     # 모달 자동 응답 — 사람이 '예'를 누른 것과 같은 경로를 탄다
     rpmod.LightConfirmDialog.ask = classmethod(lambda cls, *a, **k: True)
+    # 세 버튼 팝업(용어 통일 거절·이음매 결정 — '이 곳만' 버튼이 붙어 `choose`를 쓴다)도
+    #   강조 버튼('전체 통일'·'함께 결정')을 누른 것으로 — 위 ask=True와 같은 결정이다.
+    #   ⚠ 이걸 빼면 실제 모달이 떠서 E2E가 무한정 멈춘다(2026-12-07 실측).
+    rpmod.LightConfirmDialog.choose = classmethod(lambda cls, *a, **k: "yes")
     rpmod.ReviewPanel._warn_popup = lambda self, *a, **k: None
     rpmod.ReviewPanel._confirm_popup = lambda self, *a, **k: True
     mw.MainWindow._warn_popup = lambda self, *a, **k: None

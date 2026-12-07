@@ -23,12 +23,13 @@ import time
 from PySide6.QtCore import Qt, Signal, QTimer, QRect, QSize, QPoint, QEvent
 from PySide6.QtGui import (
     QTextOption, QPainter, QFont, QColor, QLinearGradient,
-    QTextCursor, QTextCharFormat, QTextDocument,
+    QTextCursor, QTextCharFormat, QTextDocument, QCursor,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QDialog, QPushButton,
     QGraphicsDropShadowEffect, QLineEdit, QStyle, QStyleOptionFrame,
     QScrollArea, QFrame, QTextBrowser, QSplitter, QTextEdit, QLayout, QSizePolicy,
+    QApplication, QMenu,
 )
 
 from ui.widgets.components import (
@@ -555,10 +556,12 @@ class LightConfirmDialog(QDialog):
     · 앱이 다크 모드여도 항상 라이트 — 전역 QSS는 objectName 로컬 선택자로 덮는다.
     · 헤드타이틀을 본문 안에 직접 그리므로 OS 타이틀바 색(다크 프레임)에 좌우되지 않는다.
     · 기본 버튼 = '확인'(강조), Esc/취소 = 거부.
+    · alt_text를 주면 두 버튼 사이에 세 번째 행동 버튼을 둔다(`choose`가 "alt"를 돌려준다)
+      — 일괄 결정 팝업의 '이 곳만 수락/거절'.
     """
 
     def __init__(self, parent, title: str, message: str,
-                 yes_text: str = "확인", no_text: str = "취소"):
+                 yes_text: str = "확인", no_text: str = "취소", alt_text: str = None):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -591,6 +594,14 @@ class LightConfirmDialog(QDialog):
         yes_btn.setDefault(True)
         yes_btn.clicked.connect(lambda: (setattr(self, "choice", "yes"), self.accept()))
         btns.addWidget(no_btn)
+        if alt_text:
+            # 생김새는 '취소'와 같은 보조 버튼 — 기본(강조) 행동은 여전히 yes 하나다.
+            alt_btn = QPushButton(alt_text)
+            alt_btn.setObjectName("lcdNo")
+            alt_btn.setCursor(Qt.PointingHandCursor)
+            alt_btn.setAutoDefault(False)
+            alt_btn.clicked.connect(lambda: (setattr(self, "choice", "alt"), self.reject()))
+            btns.addWidget(alt_btn)
         btns.addWidget(yes_btn)
         lay.addLayout(btns)
 
@@ -629,13 +640,14 @@ class LightConfirmDialog(QDialog):
 
     @classmethod
     def choose(cls, parent, title: str, message: str,
-               yes_text: str = "확인", no_text: str = "취소"):
+               yes_text: str = "확인", no_text: str = "취소", alt_text: str = None):
         """두 버튼이 **둘 다 행동**일 때 — "yes" / "no" / None(Esc·닫기 = 아무것도 안 함).
+        alt_text를 주면 그 버튼은 "alt"다.
 
         `ask`는 '아니오'와 Esc를 구분하지 않는다. 두 버튼이 '이어서 검토'와 '새로 분석'처럼
         각자 일을 시키면 Esc가 그중 하나(새 분석 = AI 재호출)로 읽히면 안 된다.
         """
-        dlg = cls(parent, title, message, yes_text, no_text)
+        dlg = cls(parent, title, message, yes_text, no_text, alt_text)
         dlg.exec()
         choice = dlg.choice
         dlg.deleteLater()
@@ -1919,7 +1931,10 @@ class ReviewPanel(QWidget):
         #   빈 공간이 생겼다(실측 137px vs 정답 14px). 필요 높이(hfw)만큼만 차지.
         card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         card.setCursor(Qt.PointingHandCursor)
-        card.mousePressEvent = lambda _e, c=cid: self._scroll_to(c)
+        # 왼쪽 클릭만 카드로 이동한다 — 오른쪽 클릭은 '이 곳만' 메뉴(_card_menu)다. 메뉴가 뜬
+        #   사이 카드가 맨 위로 미끄러져 가면 메뉴가 어느 카드를 가리키는지 헷갈린다.
+        card.mousePressEvent = (
+            lambda e, c=cid: self._scroll_to(c) if e.button() == Qt.LeftButton else None)
         cl = QVBoxLayout(card)
         cl.setSpacing(10)
         cl.setContentsMargins(14, 12, 14, 14)
@@ -1953,11 +1968,22 @@ class ReviewPanel(QWidget):
             rep_lbl.setVisible(False)   # 숨은 위젯은 레이아웃에서 빠진다(여백도 안 생김)
         top.addWidget(rep_lbl)
         card._rep_lbl = rep_lbl
+        # '개별' 표지 — 이 등장은 '이 곳만'(Shift+클릭) 처리돼 다른 카드의 일괄 결정이
+        #   바꾸지 않는다(_set_solo). 반복 라벨과 같은 이유로 처음부터 만들고 숨김만
+        #   지정한다(부모 없는 위젯을 보이게 하면 최상위 창이 뜬다). 표시 전환은 _style_card.
+        solo_lbl = label("개별")
+        solo_lbl.setStyleSheet(_outline_pill_qss(pal["accent"]))
+        solo_lbl.setToolTip("‘이 곳만’ 처리한 카드입니다 — 다른 카드의 일괄 결정이 이 카드를 "
+                            "바꾸지 않습니다.\nShift 없이 다시 누르면 일괄 결정으로 돌아갑니다.")
+        if not occ.get("solo"):
+            solo_lbl.setVisible(False)
+        top.addWidget(solo_lbl)
+        card._solo_lbl = solo_lbl
 
         top.addStretch()
         accept_btn = IconButton("check", size=15, role="text_dim")
         reject_btn = IconButton("x", size=15, role="text_dim")
-        
+
         auto_apply = self._options.get("auto_apply", False)
         if auto_apply:
             accept_btn.setEnabled(False)
@@ -1965,9 +1991,14 @@ class ReviewPanel(QWidget):
             accept_btn.setCursor(Qt.ArrowCursor)
             reject_btn.setCursor(Qt.ArrowCursor)
         else:
-            accept_btn.clicked.connect(lambda _e, o=occ, c=card: self._set_status(o, c, "accepted"))
-            reject_btn.clicked.connect(lambda _e, o=occ, c=card: self._set_status(o, c, "rejected"))
-            
+            accept_btn.clicked.connect(lambda _e, o=occ, c=card: self._on_decide(o, c, "accepted"))
+            reject_btn.clicked.connect(lambda _e, o=occ, c=card: self._on_decide(o, c, "rejected"))
+            accept_btn.setToolTip("수락\n" + self._SOLO_HINT_ACC)
+            reject_btn.setToolTip("거절\n" + self._SOLO_HINT_REJ)
+            card.setContextMenuPolicy(Qt.CustomContextMenu)
+            card.customContextMenuRequested.connect(
+                lambda _p, o=occ: self._card_menu(o))
+
         top.addWidget(accept_btn)
         top.addWidget(reject_btn)
         cl.addLayout(top)
@@ -2063,14 +2094,16 @@ class ReviewPanel(QWidget):
             _o, _c = data.get("original", ""), data.get("corrected", "")
             accept_btn.setToolTip(
                 f"이 이음매를 '{_c}' 쪽으로 결정하고, 같은 이음매를 쓰는 "
-                f"다른 항목 {n}건에도 함께 반영합니다.")
+                f"다른 항목 {n}건에도 함께 반영합니다.\n" + self._SOLO_HINT_ACC)
             reject_btn.setToolTip(
                 f"이 이음매를 '{_o}' 쪽으로 결정하고, 같은 이음매를 쓰는 "
-                f"다른 항목 {n}건에도 함께 반영합니다.")
+                f"다른 항목 {n}건에도 함께 반영합니다.\n" + self._SOLO_HINT_REJ)
         elif not auto_apply and self._flip_info(data)[0]:
             _o, _c = data.get("original", ""), data.get("corrected", "")
-            accept_btn.setToolTip(f"문서 전체를 '{_c}' 표기로 통일합니다.")
-            reject_btn.setToolTip(f"문서 전체를 '{_o}' 표기로 통일합니다.")
+            accept_btn.setToolTip(f"문서 전체를 '{_c}' 표기로 통일합니다.\n"
+                                  + self._SOLO_HINT_ACC)
+            reject_btn.setToolTip(f"문서 전체를 '{_o}' 표기로 통일합니다.\n"
+                                  + self._SOLO_HINT_REJ)
 
         card._occ = occ
         card._accept_btn = accept_btn
@@ -2092,7 +2125,8 @@ class ReviewPanel(QWidget):
             return
         active = self._active_occ_id
         for cd in self._cards:
-            key = (cd._occ["status"], cd.property("occ_id") == active)
+            key = (cd._occ["status"], cd.property("occ_id") == active,
+                   bool(cd._occ.get("solo")))
             if getattr(cd, "_styled", None) != key:
                 self._style_card(cd)
 
@@ -2144,7 +2178,13 @@ class ReviewPanel(QWidget):
         card.setStyleSheet(
             f"QFrame#card_{cid} {{ background: {bg_color}; border: 1px solid {border_color}; "
             f"{left}border-radius: 8px; }}")
-        card._styled = (st, is_active)   # _restyle_dirty 비교 기준
+        solo = bool(card._occ.get("solo"))
+        lbl = getattr(card, "_solo_lbl", None)
+        # 상태가 실제로 바뀔 때만 건드린다(불필요한 레이아웃 무효화 방지). 이 시점의 라벨은
+        #   이미 카드의 자식이라 보이게 해도 최상위 창이 되지 않는다(_create_card 참조).
+        if lbl is not None and lbl.isHidden() == solo:
+            lbl.setVisible(solo)
+        card._styled = (st, is_active, solo)   # _restyle_dirty 비교 기준
 
     # ── 상태 토글 ─────────────────────────────────
     @staticmethod
@@ -2165,10 +2205,15 @@ class ReviewPanel(QWidget):
           _unify_dialog(그룹 전체 + 반대 방향 동시 처리)로 라우팅한다. 이 라우팅은
           auto 분기보다 우선한다 — 그렇지 않으면 통일로 생성된(auto=True) 반대 카드를
           되돌릴 때 '이 카드만' 팝업이 가로채 통일 복귀가 불가능해진다.
+        · ★'이 곳만'(Shift+클릭·우클릭 메뉴)은 이 함수가 아니라 `_set_solo`다. 여기(Shift 없는
+          클릭)에 개별 카드가 들어오면 고정을 풀고 일괄 결정으로 처리한다 — 단, 확인 팝업이
+          있는 경로(통일 거절·이음매)는 **확인된 뒤에** 푼다(`_apply_unify`·`_do_junction`).
         """
         self._note_interaction()   # 연타 중엔 프리페치를 쉬게 해 클릭 반응을 지킨다
-        if occ["status"] == status:
+        if occ["status"] == status and not occ.get("solo"):
             # 같은 선택 재클릭 — 자동 전파 상태였다면 '직접 확인'으로 승격만.
+            #   (개별 카드는 예외 — Shift 없이 누르면 고정을 풀고 일괄 결정으로 간다.
+            #    같은 선택이어도 그 결정을 형제 카드에 퍼뜨리는 것이 그 클릭의 뜻이다.)
             occ["auto"] = False
             occ["by_user"] = True
             return
@@ -2199,12 +2244,16 @@ class ReviewPanel(QWidget):
             occ["status"] = status
             occ["auto"] = False
             occ["by_user"] = True
+            # '이 카드만' = Shift+클릭과 같은 결정이다 — 같은 '개별' 표지를 달아 둔다.
+            occ["solo"] = True
             confirmed = True
         else:
             occ["status"] = status
             occ["auto"] = False
             occ["by_user"] = True
+            occ["solo"] = False      # Shift 없이 누른 개별 카드는 일괄 결정으로 돌아온다
             # 같은 단어의 나머지 반복 카드(사용자 미개입)에 동일 선택 전파.
+            #   (개별 카드는 by_user라 여기서 이미 빠진다.)
             others = [o for o in self._occ
                       if o["ci"] == ci and o is not occ
                       and not o.get("shadowed") and not o.get("by_user")]
@@ -2213,9 +2262,12 @@ class ReviewPanel(QWidget):
                 o["auto"] = True
             if others:
                 lbl = "수락" if status == "accepted" else "거절"
+                kept = sum(1 for o in self._occ
+                           if o["ci"] == ci and o is not occ and o.get("solo")
+                           and not o.get("shadowed") and o["status"] != status)
                 self._toast(
                     f"‘{self._short_orig(occ['c'])}’ 반복 {len(others) + 1}항목을 ‘{lbl}’ 선택으로 "
-                    f"일괄 처리했습니다.")
+                    f"일괄 처리했습니다." + self._solo_note(kept))
         self._derive(ci)
         # ★겹침 합성을 다시 계산한다(2026-10-17). 여기서 이 교정 하나만 파생하고 끝내던
         #   동안엔, 안쪽 카드('리플렛'→'리플릿')를 전부 거절해도 바깥 카드가 '리플릿 등'으로
@@ -2228,6 +2280,85 @@ class ReviewPanel(QWidget):
         self._emit_counts()
         if not confirmed:
             self._check_conflict(ci)
+
+    # ── 이 곳만(개별) 처리 ─────────────────────────
+    #   사용자 결정(2026-12-07): 버튼을 늘리지 않고 ✓/✕를 **Shift+클릭**하면 그 카드만 정한다
+    #   (발견 경로는 카드 우클릭 메뉴·버튼 툴팁·일괄 결정 팝업의 세 번째 버튼). 그렇게 정한
+    #   등장은 `occ["solo"]`로 고정돼 이후 다른 카드의 일괄 결정(반복 전파·용어 통일·이음매)이
+    #   바꾸지 않는다. 고정은 그 카드를 Shift 없이 다시 누를 때 풀린다.
+    _SOLO_HINT_ACC = "Shift+클릭: 이 곳만 수락(다른 카드에 퍼지지 않음)"
+    _SOLO_HINT_REJ = "Shift+클릭: 이 곳만 거절(다른 카드에 퍼지지 않음)"
+
+    def _on_decide(self, occ: dict, card: QFrame, status: str):
+        """✓/✕ 클릭 — Shift를 누르고 있으면 이 곳만, 아니면 종전 일괄 결정."""
+        if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            self._set_solo(occ, status)
+        else:
+            self._set_status(occ, card, status)
+
+    def _card_menu(self, occ: dict):
+        """카드 우클릭 메뉴 — Shift+클릭을 모르는 교정자도 찾을 수 있는 '이 곳만' 경로."""
+        pal = current_palette()
+        menu = QMenu(self)
+        # 계정 메뉴(app_header)와 같은 생김새. 셀렉터가 있는 스타일시트라 툴팁을 덮지 않는다.
+        menu.setStyleSheet(
+            f"QMenu{{background:{pal['surface']};color:{pal['text']};"
+            f"border:1px solid {pal['border_strong']};border-radius:8px;padding:6px;}}"
+            f"QMenu::item{{padding:7px 18px;border-radius:6px;}}"
+            f"QMenu::item:selected{{background:{pal['surface_hover']};}}")
+        acc = menu.addAction("이 곳만 수락\tShift+클릭")
+        rej = menu.addAction("이 곳만 거절\tShift+클릭")
+        act = menu.exec(QCursor.pos())
+        menu.deleteLater()
+        if act is acc:
+            self._set_solo(occ, "accepted")
+        elif act is rej:
+            self._set_solo(occ, "rejected")
+
+    def _has_group(self, occ: dict) -> bool:
+        """이 등장의 결정이 Shift 없이 눌렀다면 다른 카드에도 퍼졌는가(개별 처리 안내 여부)."""
+        c = occ["c"]
+        if len(self._junction_members(c)) > 1 or self._flip_info(c)[0]:
+            return True
+        return any(o["ci"] == occ["ci"] and o is not occ and not o.get("shadowed")
+                   for o in self._occ)
+
+    @staticmethod
+    def _solo_note(kept: int, held=()) -> str:
+        """일괄 결정 안내에 덧붙이는 개별 카드 문구(없으면 빈 문자열)."""
+        out = ""
+        if kept:
+            out += f"\n개별 처리한 {kept}곳은 그대로 둡니다."
+        for x in held:
+            out += (f"\n‘{x.get('original', '')}’ 카드는 이 곳만 수락한 자리가 있어 "
+                    f"이번 결정에서 뺐습니다 — 직접 정하세요.")
+        return out
+
+    def _set_solo(self, occ: dict, status: str):
+        """이 곳만 수락/거절 — 이 등장 하나만 정하고 아무 데도 퍼뜨리지 않는다.
+
+        · 반복 전파·용어 통일(_unify_dialog)·이음매(_junction_dialog) 라우팅을 **모두 건너뛴다**.
+          일관성 카드도 여기서는 '문서 전체 표기 선택'이 아니라 그 자리 하나의 결정이다
+          (사용자 결정 2026-12-07 — 의도적으로 두 표기를 남기는 것을 허용).
+        · 겹침 합성(_compose_overlaps)은 **그대로 돈다** — 전파가 아니라, 안쪽 카드의 거절이
+          바깥 카드 값에 실제로 반영되게 하는 장치다(빼면 거절한 교정이 문서에 들어간다).
+        · 같은 상태를 Shift+클릭하면 상태는 그대로 두고 고정만 한다(일괄 처리된 카드를 지키기).
+        """
+        self._note_interaction()
+        occ["status"] = status
+        occ["auto"] = False
+        occ["by_user"] = True
+        occ["solo"] = True
+        self._derive(occ["ci"])
+        self._compose_overlaps()
+        self._restyle_dirty()
+        self._scroll_to(occ["uid"])
+        self._emit_counts()
+        if self._has_group(occ):
+            lbl = "수락" if status == "accepted" else "거절"
+            self._toast(f"‘{self._short_orig(occ['c'])}’ 이 곳만 ‘{lbl}’했습니다.\n"
+                        f"다른 카드의 일괄 결정은 이 카드를 바꾸지 않습니다.",
+                        title="이 곳만 처리")
 
     def _on_corrected_edited(self, data: dict, le):
         """교정값 인라인 수정 — 값이 바뀌면 correction에 반영하고 '수정 후 적용' 표시.
@@ -2253,7 +2384,8 @@ class ReviewPanel(QWidget):
         self._emit_counts()   # '직접수정' 집계 칩 즉시 갱신
 
     def _check_conflict(self, ci: int):
-        sts = [o["status"] for o in self._occ if o["ci"] == ci]
+        # 개별(이 곳만) 등장은 사용자가 일부러 갈라 둔 자리라 '엇갈림'으로 세지 않는다.
+        sts = [o["status"] for o in self._occ if o["ci"] == ci and not o.get("solo")]
         if "accepted" in sts and "rejected" in sts:
             orig = self._corrections[ci].get("original", "")
             n_acc = sts.count("accepted")
@@ -2550,13 +2682,53 @@ class ReviewPanel(QWidget):
             plan.append((m, new, settled))
         return plan
 
+    def _junction_hold(self, c: dict, status: str, plan: list, active_occ=None):
+        """이음매 결정이 건드리지 않는 개별(이 곳만) 등장 — (그대로 두는 곳 수, 결정에서 빼는
+        교정들, 값을 두고 상태만 바꾸는 교정의 id 집합).
+
+        · 개별 등장의 **상태**는 바꾸지 않는다. 결과가 실제로 달라지는 곳만 센다.
+        · 교정값(corrected)은 그 교정의 **모든 등장이 공유**한다. 그래서 '이 곳만 수락'한 자리가
+          있는 교정의 값을 바꾸면 사용자가 수락한 표기가 몰래 달라진다 → 그 교정은 이번 결정에서
+          통째로 뺀다(사용자가 고친 값 `_edited`를 통일이 건너뛰는 것과 같은 처리).
+          예외: 누른 카드 자신을 **거절**하는 경우 — 값을 원문으로 되돌릴 필요 없이 상태만 거절로
+          바꾸면 되므로 값을 그대로 두고(개별 수락 자리는 그 값으로 남는다) 나머지만 거절한다.
+        active_occ: 지금 누른 등장 — 이 결정으로 고정이 풀리므로 개별로 치지 않는다.
+        """
+        kept, held, keep_value = 0, [], set()
+        for m, new, settled in plan:
+            solos = [o for o in self._occ
+                     if o["c"] is m and o.get("solo") and o is not active_occ
+                     and not o.get("shadowed")]
+            if not solos:
+                continue
+            m_orig = m.get("original") or ""
+            if new != (m.get("corrected") or "") and any(
+                    o["status"] == "accepted" for o in solos):
+                if m is c and new == m_orig:
+                    keep_value.add(id(m))
+                else:
+                    held.append(m)
+                    continue
+            if new == m_orig:
+                want = "rejected"
+            elif settled:
+                want = "accepted"
+            else:
+                continue                  # 상태를 건드리지 않는 카드
+            kept += sum(1 for o in solos if o["status"] != want)
+        return kept, held, keep_value
+
     def _junction_dialog(self, occ: dict, status: str):
-        """이음매 결정 확인 팝업 — 그룹 전체에 어떻게 반영되는지 미리 보여준다."""
+        """이음매 결정 확인 팝업 — 그룹 전체에 어떻게 반영되는지 미리 보여준다.
+        세 번째 버튼 '이 곳만'은 그룹에 퍼뜨리지 않고 이 카드 하나만 정한다(_set_solo)."""
         c = occ["c"]
         plan = self._junction_plan(c, status)
+        kept, held, _kv = self._junction_hold(c, status, plan, active_occ=occ)
         lines = []
         for m, new, settled in plan:
             m_orig = m.get("original", "")
+            if any(m is h for h in held):
+                continue                  # 안내 끝의 _solo_note가 따로 알린다
             if new == m_orig:
                 lines.append(f"· {m_orig} — 원문 유지")
             elif settled:
@@ -2566,14 +2738,18 @@ class ReviewPanel(QWidget):
                 lines.append(f"· {m_orig} → {new}  (남은 띄어쓰기는 따로 결정)")
         target = (c.get("corrected") if status == "accepted"
                   else c.get("original"))
-        if not LightConfirmDialog.ask(
+        lbl = "수락" if status == "accepted" else "거절"
+        choice = LightConfirmDialog.choose(
                 self, "띄어쓰기 이음매 결정",
                 f"'{target}' 쪽으로 결정합니다.\n"
                 f"같은 이음매를 쓰는 항목이 함께 조정됩니다.\n\n"
-                + "\n".join(lines)):
-            return
+                + "\n".join(lines) + self._solo_note(kept, held),
+                yes_text="함께 결정", alt_text=f"이 곳만 {lbl}")
         # 팝업 테어다운을 먼저 끝낸다(유령 창 방지 — _unify_dialog와 같은 이유).
-        QTimer.singleShot(0, lambda: self._do_junction(occ, status))
+        if choice == "yes":
+            QTimer.singleShot(0, lambda: self._do_junction(occ, status))
+        elif choice == "alt":
+            QTimer.singleShot(0, lambda: self._set_solo(occ, status))
 
     def _do_junction(self, occ: dict, status: str):
         """이음매 결정 반영 — corrected만 고치고 그룹 상태를 함께 확정한다.
@@ -2581,12 +2757,19 @@ class ReviewPanel(QWidget):
         ⚠ **카드 목록을 재구성하지 않는다.** 원문(original)이 그대로이므로 등장 위치·
         개수가 변하지 않는다 — 즉 `_sync_cards`도 앵커 복원도 필요 없고, 바뀐 카드만
         다시 칠하면 된다([[review-card-list-perf]]의 '상태만 바뀌면 _restyle_dirty' 경로).
+        ⚠ 개별(이 곳만) 등장은 상태를 바꾸지 않고, 개별 수락 자리가 있는 교정은 값을 바꾸지
+          않는다(_junction_hold). 누른 카드 자신의 고정은 이 결정으로 풀린다.
         """
         c = occ["c"]
+        occ["solo"] = False          # Shift 없이 눌러 확인했다 = 일괄 결정으로 돌아온다
         plan = self._junction_plan(c, status)
+        _kept, held, keep_value = self._junction_hold(c, status, plan)
+        held_ids = {id(m) for m in held}
         changed = set()
         for m, new, settled in plan:
-            if new != (m.get("corrected") or ""):
+            if id(m) in held_ids:
+                continue
+            if new != (m.get("corrected") or "") and id(m) not in keep_value:
                 m["corrected"] = new
                 changed.add(id(m))
                 # 어절 경계 판정은 corrected에 의존한다 — 메모를 지워 재계산시킨다
@@ -2604,7 +2787,7 @@ class ReviewPanel(QWidget):
             else:
                 continue
             for o in self._occ:
-                if o["c"] is m:
+                if o["c"] is m and not o.get("solo"):
                     o["status"] = m_status
                     o["auto"] = False
                     o["by_user"] = True
@@ -2618,9 +2801,10 @@ class ReviewPanel(QWidget):
         self._restyle_dirty()
         self._refresh_preview(defer=True)
         self._emit_counts()
-        others = len(plan) - 1
-        if others > 0:
-            self._toast(f"같은 이음매를 쓰는 항목 {others}건에 함께 반영했습니다.",
+        others = len(plan) - 1 - len(held)
+        if others > 0 or held:
+            self._toast(f"같은 이음매를 쓰는 항목 {max(others, 0)}건에 함께 반영했습니다."
+                        + self._solo_note(_kept, held),
                         title="띄어쓰기 이음매 결정")
         self._scroll_to(occ["uid"])
 
@@ -2652,26 +2836,35 @@ class ReviewPanel(QWidget):
         ★수락은 **확인 팝업 없이** 바로 반영하고 토스트로 알린다(사용자 결정 2026-10-19 — 제안대로
         통일하는 것은 카드에 이미 적힌 결과라 팝업이 정보 없이 조작만 한 번 더 시켰다). 거절은
         다수 표기 쪽을 바꾸는 방향이라 무엇이 몇 곳 바뀌는지 팝업으로 보여 주고 확인받는다.
+        ★거절 팝업의 세 번째 버튼 '이 곳만 거절'(사용자 결정 2026-12-07) — 교정자가 '문서 전체가
+        바뀐다'는 것을 처음 알게 되는 바로 그 자리에서 이 카드 하나만 원문대로 둘 수 있게 한다.
+        ⚠ 개별(이 곳만) 등장은 통일이 바꾸지 않는다 — 안내에 그 수를 함께 적는다(_unify_hold).
         """
         c = occ["c"]
         orig, corr = c.get("original", ""), c.get("corrected", "")
         target = corr if status == "accepted" else orig
-        lines = "\n".join(f"· '{f}' {n}곳 → '{target}'" for f, n in self._unify_plan(c, target))
+        lines = "\n".join(f"· '{f}' {n}곳 → '{target}'"
+                          for f, n in self._unify_plan(c, target, active_occ=occ))
+        kept, held = self._unify_hold(c, target, active_occ=occ)
+        note = self._solo_note(kept, held)
         if status == "accepted":
             self._do_unify(occ, target)
             self._toast(f"문서 전체를 '{target}' 표기로 통일했습니다."
-                        + (f"\n{lines}" if lines else ""), title="용어 일관성 통일")
+                        + (f"\n{lines}" if lines else "") + note, title="용어 일관성 통일")
             return
-        if not LightConfirmDialog.ask(
+        choice = LightConfirmDialog.choose(
                 self, "용어 일관성 통일",
                 f"문서 전체를 '{target}' 표기로 통일합니다."
-                + (f"\n\n{lines}" if lines else "")):
-            return
+                + (f"\n\n{lines}" if lines else "") + (f"\n{note}" if note else ""),
+                yes_text="전체 통일", alt_text="이 곳만 거절")
         # 팝업이 완전히 닫힌 '다음 틱'에 실행 — 아래 작업(재판정·카드 재생성·미리보기
         #   재렌더)이 큰 문서에서 UI를 수 초 점유하는데, 팝업 창이 파괴되기 전에
         #   프리즈가 시작되면 빈 유령 창(응답 없는 흰 창)으로 화면에 남는다(사용자 보고).
         #   singleShot(0)으로 대화상자 테어다운을 먼저 완료시킨다.
-        QTimer.singleShot(0, lambda: self._do_unify(occ, target))
+        if choice == "yes":
+            QTimer.singleShot(0, lambda: self._do_unify(occ, target))
+        elif choice == "alt":
+            QTimer.singleShot(0, lambda: self._set_solo(occ, "rejected"))
 
     def _do_unify(self, occ: dict, target: str):
         """_unify_dialog의 실제 반영.
@@ -2837,15 +3030,52 @@ class ReviewPanel(QWidget):
                       (x.get("_unify_base") or ("",))[0]]
         return [f for f in dict.fromkeys(forms) if f]
 
-    def _unify_plan(self, c: dict, target: str) -> list:
-        """낱말 전체를 target으로 통일하면 바뀌는 표기 — [(표기, 곳 수)](target 제외)."""
+    def _unify_hold(self, c: dict, target: str, active_occ=None, members=None):
+        """통일이 건드리지 않는 개별(이 곳만) 등장 — (그대로 두는 곳 수, 통일에서 빼는 카드들).
+
+        · 개별 등장의 **상태**는 바꾸지 않는다. 결과가 실제로 달라지는 곳만 센다(이미 목표
+          상태인 개별 등장은 안내할 것이 없다).
+        · 교정값(corrected)은 카드의 **모든 등장이 공유**한다. '이 곳만 수락'한 자리가 있는
+          카드의 값을 바꾸면 사용자가 수락한 표기가 몰래 달라지므로 그 카드는 통째로 뺀다
+          (`_edited` 카드를 건너뛰는 것과 같은 처리). 값이 바뀌는 건 3형태 이상 낱말의 형제
+          카드뿐이다 — 누른 카드 자신은 수락이면 값 그대로, 거절이면 원문=목표라 값을 안 바꾼다.
+        active_occ: 지금 누른 등장 — 이 결정으로 고정이 풀리므로 개별로 치지 않는다.
+        """
+        members = members if members is not None else self._unify_members(c)
+        kept, held = 0, []
+        for x in members:
+            if x.get("_edited") and x is not c:
+                continue
+            solos = [o for o in self._occ
+                     if o["c"] is x and o.get("solo") and o is not active_occ
+                     and not o.get("shadowed")]
+            if not solos:
+                continue
+            if x.get("original") == target:
+                want = "rejected"
+            elif x.get("corrected") != target and any(
+                    o["status"] == "accepted" for o in solos):
+                held.append(x)
+                continue
+            else:
+                want = "accepted"
+            kept += sum(1 for o in solos if o["status"] != want)
+        return kept, held
+
+    def _unify_plan(self, c: dict, target: str, active_occ=None) -> list:
+        """낱말 전체를 target으로 통일하면 바뀌는 표기 — [(표기, 곳 수)](target 제외).
+        개별(이 곳만) 등장과 통일에서 빠지는 카드(_unify_hold)는 세지 않는다."""
         members = self._unify_members(c)
+        _kept, held = self._unify_hold(c, target, active_occ, members)
         out = []
         for f in self._unify_forms(members):
             if f == target:
                 continue
             card = next((x for x in members if x.get("original") == f), None)
-            n = (sum(1 for o in self._occ if o["c"] is card and not o.get("shadowed"))
+            if card is not None and any(card is h for h in held):
+                continue
+            n = (sum(1 for o in self._occ if o["c"] is card and not o.get("shadowed")
+                     and (not o.get("solo") or o is active_occ))
                  if card is not None else self._count_substring(f))
             if n:
                 out.append((f, n))
@@ -2865,19 +3095,28 @@ class ReviewPanel(QWidget):
         ⚠ 사용자가 교정값을 직접 고친 형제 카드(_edited)는 건드리지 않는다.
         ⚠ _build_occurrences 전체 재구성은 다른 카드의 부분 수락/거절(occ 단위) 상태를 지우므로
           쓰지 않는다 — occ 상태를 보존한 채 판정만 다시 돈다.
+        ⚠ 개별(이 곳만) 등장은 상태를 바꾸지 않고, 개별 수락 자리가 있어 값을 바꿀 수 없는
+          형제 카드는 통째로 건너뛴다(_unify_hold). active_occ의 고정은 여기서 풀린다 —
+          Shift 없이 눌러(거절이면 팝업까지 확인해) 일괄 결정을 고른 등장이다.
+          그 결과는 `self._unify_last`(그대로 둔 곳 수, 뺀 카드들)에 남긴다(일괄 안내용).
         """
         # 카드 목록이 어디까지 만들어져 있는지 '등장 uid'로 기억 — 아래 재정렬로
         #   인덱스 기준 경계(_loaded_card_count)는 의미를 잃는다.
         prev_last_uid = (self._occ[self._loaded_card_count - 1]["uid"]
                          if 0 < self._loaded_card_count <= len(self._occ) else None)
+        if active_occ is not None:
+            active_occ["solo"] = False
         members = self._unify_members(c)
         forms = self._unify_forms(members)
         reason = f"띄어쓰기 일관성(사용자 선택) — 문서 전체를 '{target}' 표기로 통일"
+        kept, held = self._unify_hold(c, target, members=members)
+        held_ids = {id(x) for x in held}
+        self._unify_last = (kept, held)
 
         def _set(x, st):
-            x["status"] = st
+            x["status"] = st             # 파생값 — 아래 _derive_all이 등장 상태로 다시 정한다
             for o in self._occ:
-                if o["c"] is x:
+                if o["c"] is x and not o.get("solo"):
                     o["status"] = st
                     o["auto"] = False
                     o["by_user"] = True
@@ -2885,6 +3124,8 @@ class ReviewPanel(QWidget):
         changed = set()
         for x in members:
             if x.get("_edited") and x is not c:
+                continue
+            if id(x) in held_ids:
                 continue
             if x.get("original") == target:
                 _set(x, "rejected")
@@ -3158,12 +3399,17 @@ class ReviewPanel(QWidget):
         self._loaded_card_count = 0
         self._new_scroll_content()
         self._batch_flip = True
+        kept_all, held_all = 0, []
         try:
             for act, ci, orig, corr in jobs:
                 if not (0 <= ci < len(self._corrections)):
                     continue
                 # flip = 그 카드의 원문 표기로, accept = 그 카드의 교정 표기로 낱말 전체를 통일.
                 self._apply_unify(self._corrections[ci], orig if act == "flip" else corr)
+                # 개별(이 곳만) 등장은 통일이 건드리지 않았다 — 조용히 넘기지 않고 모아 알린다.
+                kept, held = self._unify_last
+                kept_all += kept
+                held_all += [x for x in held if not any(x is h for h in held_all)]
         finally:
             self._batch_flip = False
         self._set_grid_title("교정 제안", self._CARD_STOPS)
@@ -3171,6 +3417,9 @@ class ReviewPanel(QWidget):
         self._rebuild_cards()
         self._refresh_preview()
         self._emit_counts()
+        if kept_all or held_all:
+            self._toast("표기 일관성 제안을 적용했습니다." + self._solo_note(kept_all, held_all),
+                        title="이 곳만 처리한 카드")
         return len(jobs)
 
     # ── 가족 카드 ──────────────────────────────────
