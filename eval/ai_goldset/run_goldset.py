@@ -1062,7 +1062,7 @@ def phase_a_spacing_guard():
 def _det_finders():
     """(이름, finder, kiwi 필요 여부) 목록 — 워커가 쓰는 결정론 finder 전수."""
     from core import spacing_rules as sr, josa_rules as jr, bracket_rules as br
-    from core import quote_rules as qr, spelling_pairs as sp, morph
+    from core import quote_rules as qr, spelling_pairs as sp, morph, saisiot as ss
     return morph, [
         ("punct_spacing",       sr.find_punct_spacing,               False),
         ("quote_spacing",       sr.find_quote_spacing,               False),
@@ -1079,6 +1079,7 @@ def _det_finders():
         ("quote_punct_spacing", qr.find_quote_punct_spacing,         False),
         ("reversed_quotes",     qr.find_reversed_quotes,             False),
         ("spelling_pairs",      sp.find_spelling_fixes,              False),
+        ("saisiot",             ss.find_saisiot_fixes,               True),
         ("spacing_suggestions", morph.find_spacing_suggestions,      True),
         ("dependent_noun",      morph.find_dependent_noun_spacing,   True),
         ("symbol_noun",         morph.find_symbol_noun_spacing,      True),
@@ -1133,6 +1134,11 @@ _CLEAN_CORPUS = [
     #   '지난주'는 등재 명사인데 kiwi가 지나+ㄴ(ETM)+주(NNB)로 봐 '지난 주'로 쪼갰다.
     #   ETM 경로에 사전 가드가 없던 것이 원인(MM/NR 분기에만 있었음). 지난달/지난해는 대조군.
     "지난주 회의에서 지난달 실적과 지난해 목표를 검토했다.",
+    # 사이시옷([5.8.3], 2026-12-18) — 정상형 · 도로명 주소('1가길'의 가/길 → 갓길 오탐 실측) ·
+    #   띄어 쓴 '최소 값'(한 낱말이 아니다) · 한자어+한자어(대가·개수·초점은 사이시옷을 적지 않는다).
+    "최솟값과 최댓값을 구하고 개수를 센다.",
+    "서울특별시 동작구 신대방1가길 77에 있다.",
+    "최소 값을 넘으면 대가를 치르고 초점을 맞춘다.",
     #   '차등'은 등재 명사인데 find_dependent_noun_spacing이 차(NNG)+등(NNB)으로 봐 '차 등'으로
     #   쪼갰다. 이 finder엔 사전 가드가 아예 없었다. '일중'도 같은 부류.
     "차등 지급 방안을 검토했다.",
@@ -1235,6 +1241,14 @@ _POS_CASES = [
     #   이 정탐이 아무 로그 없이 죽어 있었다(2026-08-05 발견·복구). 숫자 든 어절엔 사전 가드
     #   미적용이 원래 설계다. 지우지 말 것 — 지우면 같은 방식으로 다시 조용히 죽는다.
     ("dependent_noun",      "9월말까지 접수한다.",               "9월말", "9월 말"),
+    # 사이시옷([5.8.3], 2026-12-18 오류 보고 '최소값'·'최대값') — kiwi가 최소/값으로 나눠 읽는 것 ·
+    #   한 낱말로 읽는 것(근사값) · 필요 없는 사이시옷(갯수·윗층).
+    ("saisiot",             "최소값과 최대값을 구한다.",         "최소값과", "최솟값과"),
+    ("saisiot",             "최소값과 최대값을 구한다.",         "최대값을", "최댓값을"),
+    ("saisiot",             "근사값을 쓰고 이사짐을 쌌다.",      "근사값을", "근삿값을"),
+    ("saisiot",             "근사값을 쓰고 이사짐을 쌌다.",      "이사짐을", "이삿짐을"),
+    ("saisiot",             "갯수를 세고 윗층으로 갔다.",        "갯수를", "개수를"),
+    ("saisiot",             "갯수를 세고 윗층으로 갔다.",        "윗층으로", "위층으로"),
     ("spelling_pairs",      "사실이 아니였으며 예산이 됬다.",    "아니였으며", "아니었으며"),
     ("spelling_pairs",      "사실이 아니였으며 예산이 됬다.",    "됬다", "됐다"),
     ("spelling_pairs",      "왠만하면 곰곰히 생각컨대 위험을 무릎쓰고 갔다.", "왠만하면", "웬만하면"),

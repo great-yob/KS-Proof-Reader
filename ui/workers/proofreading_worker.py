@@ -933,6 +933,62 @@ class ProofreadingWorker(QThread):
             except Exception as e:
                 log(f"  [규범표기] 어문 규범 페어 스킵: {e}")
 
+        # [5.8.3] 사이시옷 표기 — '최소값'→'최솟값'(빠짐)·'갯수'→'개수'(군더더기). 원문은 어느 사전에도
+        #     없고 사이시옷을 더한(뺀) 형태가 표준국어대사전 표제어이며, 원고 문맥이 그 자리를 명사 경계로
+        #     읽을 때만 낸다(core/saisiot.py — 규칙 추측 치환 아님). norm_map에 없어 [5.7]이 못 잡고,
+        #     kiwi가 '최소/값'으로 읽어 안전망도 정상 복합어로 통과시키던 사각(2026-12-18 오류 보고).
+        #     신뢰도는 [5.7]과 같은 틀: 기본 high · 빈출(≥_FREQ_INTENTIONAL) low · 근거가 우리말샘뿐이면
+        #     (원문이 우리말샘엔 있음 — '자리수'는 다른 낱말 · 정답형이 우리말샘에만 있음) `[검수]` low.
+        if not self._stop.is_set():
+            try:
+                from core import saisiot as _ss
+                existing = {c.original for c in merged}
+                # AI가 같은 교정을 냈으면 결정론 카드로 바꿔 끼운다([5.9]와 같은 이유 — AI 켬/끔 같은 카드).
+                _ai_same = {}
+                for _i, _c in enumerate(merged):
+                    if _c.source == "ai_typo":
+                        _ai_same.setdefault((_c.original, _c.corrected), _i)
+                _taken = set()
+                net = []
+                n_rep = n_unsure = 0
+                for w, fixed, why, _kind, unsure, keys in _ss.find_saisiot_fixes(text):
+                    _i = _ai_same.get((w, fixed))
+                    if w in existing and _i is None:
+                        continue
+                    freq = max((text.count(k) for k in keys), default=0)
+                    repeated = not unsure and freq >= _FREQ_INTENTIONAL
+                    if unsure:
+                        reason = f"[검수] 사이시옷 — {why} → 사용자 결정 필요"
+                        n_unsure += 1
+                    else:
+                        reason = f"[맞춤법] 사이시옷 — {why}"
+                        if repeated:
+                            reason += f"\n— 저자 '{keys[0]}' {freq}회 반복 → 사용자 결정 필요"
+                            n_rep += 1
+                    if _i is not None:
+                        _taken.add(_i)
+                    net.append(Correction(
+                        original=w, corrected=fixed, reason=reason,
+                        source="dict", color=HL_DICT, category="맞춤법",
+                        confidence="low" if (unsure or repeated) else "high",
+                    ))
+                    existing.add(w)
+                # ⚠ 인덱스는 이 단계 시작 때 잡은 것 — extend **전에** 지운다.
+                if _taken:
+                    merged[:] = [c for i, c in enumerate(merged) if i not in _taken]
+                    log(f"  → 사이시옷 규칙과 같은 AI 교정 {len(_taken)}건 규칙 카드로 대체 "
+                        "(AI를 끈 실행과 같은 카드)")
+                if net:
+                    merged.extend(net)
+                    if len(net) - n_rep - n_unsure:
+                        det_auto.append(("사이시옷", len(net) - n_rep - n_unsure))
+                    if n_rep:
+                        det_review.append(("사이시옷(빈출)", n_rep))
+                    if n_unsure:
+                        det_review.append(("사이시옷(우리말샘)", n_unsure))
+            except Exception as e:
+                log(f"  [맞춤법] 사이시옷 검사 스킵: {e}")
+
         # [5.8.5] 활용 어간 결정론 맞춤법 — '아니였으며'→'아니었으며'처럼 **활용 어간** 오류는
         #     norm_map/eomun_pairs(표제어 수준·정답형 사전 등재 가드)에 담기지 않는다(올바른
         #     활용형은 표제어가 아니라 guard에 폐기됨). core.spelling_pairs가 비표준 어간을
